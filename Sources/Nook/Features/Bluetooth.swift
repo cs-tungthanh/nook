@@ -2,20 +2,21 @@ import AppKit
 import Combine
 import IOBluetooth
 import CoreBluetooth
-import IOKit
 
 struct BluetoothDeviceInfo: Identifiable, Equatable {
     let id: String
     let name: String
     let icon: String
     let isConnected: Bool
+    /// The last known level; it can be stale while the device is disconnected
     let battery: String?
 }
 
 /// Lists paired Bluetooth devices and connects or disconnects them.
-/// Uses IOBluetooth for the devices and CoreBluetooth only for the power and
-/// permission state. Battery levels rely on undocumented IOBluetoothDevice
-/// selectors, so they're checked before use.
+/// IOBluetooth supplies the pairings and the connect and disconnect calls, the
+/// system report says what is connected, and CoreBluetooth is only used for the
+/// power and permission state. Fallback battery levels rely on undocumented
+/// IOBluetoothDevice selectors, so they're checked before use.
 final class BluetoothManager: NSObject, ObservableObject {
     enum Availability: Equatable {
         case loading
@@ -31,6 +32,36 @@ final class BluetoothManager: NSObject, ObservableObject {
     @Published private(set) var busyDevices: Set<String> = []
     @Published private(set) var errorMessage: String?
 
+    /// A connect or disconnect in progress. The device stays busy until the system
+    /// report shows the result, or the call has finished and had time to show up.
+    private struct Attempt {
+        /// Tells this attempt from a later one for the same device
+        let token = UUID()
+        let name: String
+        let wantsConnected: Bool
+        /// The result of the IOBluetooth call, or nil while it is still running
+        var status: IOReturn?
+        var isOverdue = false
+    }
+    private var attempts: [String: Attempt] = [:] {
+        didSet {
+            let busy = Set(attempts.keys)
+            if busyDevices != busy { busyDevices = busy }
+        }
+    }
+
+    /// macOS queues connects, and a device that is off or out of range holds up
+    /// the ones behind it. A queued connect can't be cancelled (`closeConnection()`
+    /// claims to, but bluetoothd keeps trying), so only one runs at a time.
+    var isConnecting: Bool { attempts.values.contains { $0.wantsConnected } }
+
+    /// Refreshes regularly while the island is open: macOS doesn't always notify
+    /// Nook when a device connects or disconnects.
+    var isIslandShown = false { didSet { updateTimer() } }
+    private var timer: Timer?
+    /// Reports queued or running, so a slow one isn't superseded by the timer
+    private var pendingReports = 0
+
     /// Created only once Bluetooth access is allowed or the user asks for it,
     /// since creating it is what shows the permission prompt
     private var central: CBCentralManager?
@@ -44,6 +75,26 @@ final class BluetoothManager: NSObject, ObservableObject {
     /// that a newer one superseded can skip the slow report entirely.
     private let latestGeneration = LockedValue(0)
     private let reportQueue = DispatchQueue(label: "com.nook.bluetooth.report", qos: .userInitiated)
+    private let connectionQueue = DispatchQueue(label: "com.nook.bluetooth.connection", qos: .userInitiated)
+
+    private func updateTimer() {
+        guard isIslandShown != (timer != nil) else { return }
+        timer?.invalidate()
+        timer = nil
+        guard isIslandShown else {
+            // An old error shouldn't still be there next time
+            clearError()
+            return
+        }
+        // Not `refresh()`: the work must not delay the island appearing
+        scheduleRefresh()
+        let timer = Timer(timeInterval: Constants.Bluetooth.refreshInterval, repeats: true) { [weak self] _ in
+            guard let self = self, self.pendingReports == 0 else { return }
+            self.refresh()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
 
     /// Refreshes on the next main-loop turn, collapsing bursts into one. Callbacks
     /// must use this rather than `refresh()`: registering for connect
@@ -59,7 +110,16 @@ final class BluetoothManager: NSObject, ObservableObject {
         }
     }
 
-    func refresh() {
+    /// Refreshes now and once more shortly after: the system's report can lag
+    /// behind the connection callbacks.
+    private func refreshAfterConnectionChange() {
+        scheduleRefresh()
+        DispatchQueue.main.asyncAfter(deadline: .now() + Constants.Bluetooth.refreshDelay) { [weak self] in
+            self?.scheduleRefresh()
+        }
+    }
+
+    private func refresh() {
         guard let central = central else {
             guard CBManager.authorization != .notDetermined else {
                 setUnavailable(.notAsked)
@@ -83,11 +143,13 @@ final class BluetoothManager: NSObject, ObservableObject {
             let generation = refreshGeneration
             // Each IOBluetooth property read is a round trip to bluetoothd; doing
             // them on the main thread held up the island every time it opened
+            pendingReports += 1
             reportQueue.async { [weak self, latestGeneration] in
+                defer { DispatchQueue.main.async { self?.pendingReports -= 1 } }
                 // Opening and closing the island quickly queues several refreshes;
                 // only the newest one is worth a system_profiler run
                 guard generation == latestGeneration.get() else { return }
-                let paired = ((IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? []).map(Self.info)
+                let paired = ((IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? []).compactMap(Self.info)
                 let report = SystemBluetoothReport.load()
                 let devices = Self.merge(paired, with: report).sorted {
                     if $0.isConnected != $1.isConnected { return $0.isConnected }
@@ -97,6 +159,7 @@ final class BluetoothManager: NSObject, ObservableObject {
                     // A newer refresh (or Bluetooth turning off) supersedes this one
                     guard let self = self, generation == self.refreshGeneration else { return }
                     if self.devices != devices { self.devices = devices }
+                    self.settleAttempts()
                 }
             }
         default:
@@ -116,28 +179,30 @@ final class BluetoothManager: NSObject, ObservableObject {
     }
 
     func toggleConnection(_ info: BluetoothDeviceInfo) {
-        guard !busyDevices.contains(info.id), let device = IOBluetoothDevice(addressString: info.id) else { return }
+        guard attempts[info.id] == nil, info.isConnected || !isConnecting,
+              let device = IOBluetoothDevice(addressString: info.id) else { return }
         errorMessage = nil
-        busyDevices.insert(info.id)
+        // Do what the button said, which follows the system's state
+        attempts[info.id] = Attempt(name: info.name, wantsConnected: !info.isConnected)
 
-        if device.isConnected() {
-            let status = device.closeConnection()
-            if status != kIOReturnSuccess {
-                errorMessage = "Couldn't disconnect \(info.name)"
-            }
-            // The disconnect notification usually refreshes first; this catches the rest
-            DispatchQueue.main.asyncAfter(deadline: .now() + Constants.Bluetooth.refreshDelay) { [weak self] in
-                self?.busyDevices.remove(info.id)
-                self?.refresh()
+        if info.isConnected {
+            // Blocks until the connection is closed, so keep it off the main thread
+            connectionQueue.async { [weak self] in
+                let status = device.closeConnection()
+                DispatchQueue.main.async { self?.callFinished(for: info.id, status: status) }
             }
         } else {
             // With a target the call returns at once and reports to connectionComplete(_:status:)
             let status = device.openConnection(self)
+            giveUpIfUnanswered(info.id)
             if status != kIOReturnSuccess {
-                busyDevices.remove(info.id)
-                errorMessage = "Couldn't connect to \(info.name)"
+                callFinished(for: info.id, status: status)
             }
         }
+    }
+
+    private func clearError() {
+        if errorMessage != nil { errorMessage = nil }
     }
 
     /// Bluetooth settings, for turning it on or pairing; permission lives on the Permissions page
@@ -150,12 +215,62 @@ final class BluetoothManager: NSObject, ObservableObject {
     // MARK: Connection Callbacks
 
     @objc func connectionComplete(_ device: IOBluetoothDevice, status: IOReturn) {
-        let address = device.addressString ?? ""
-        busyDevices.remove(address)
-        if status != kIOReturnSuccess {
-            errorMessage = "Couldn't connect to \(device.name ?? "device") — is it on and nearby?"
+        guard let address = device.addressString else { return }
+        callFinished(for: address, status: status)
+    }
+
+    /// Without this, a connect macOS never answers would block every later one
+    private func giveUpIfUnanswered(_ id: String) {
+        guard let token = attempts[id]?.token else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Constants.Bluetooth.connectTimeout) { [weak self] in
+            guard let self = self, let attempt = self.attempts[id],
+                  attempt.token == token, attempt.status == nil else { return }
+            self.callFinished(for: id, status: kIOReturnTimeout)
         }
+    }
+
+    /// The call can return before the change happens: a speaker took over two
+    /// seconds to disconnect. Only a connect that failed is known to be over.
+    private func callFinished(for id: String, status: IOReturn) {
+        guard let attempt = attempts[id] else { return scheduleRefresh() }
+        attempts[id]?.status = status
+        let hasFailed = attempt.wantsConnected && status != kIOReturnSuccess
+        let grace = hasFailed ? Constants.Bluetooth.refreshDelay : Constants.Bluetooth.settleTimeout
+        recheck(id, token: attempt.token, until: Date().addingTimeInterval(grace))
+    }
+
+    /// Refreshes until the attempt settles or `deadline` passes. macOS doesn't
+    /// always notify Nook of a disconnect, so it has to look.
+    private func recheck(_ id: String, token: UUID, until deadline: Date) {
         scheduleRefresh()
+        DispatchQueue.main.asyncAfter(deadline: .now() + Constants.Bluetooth.refreshDelay) { [weak self] in
+            guard let self = self, self.attempts[id]?.token == token else { return }
+            if Date() >= deadline {
+                self.attempts[id]?.isOverdue = true
+                self.scheduleRefresh()
+            } else {
+                self.recheck(id, token: token, until: deadline)
+            }
+        }
+    }
+
+    /// Ends the attempts whose result is known. The device list decides, not the
+    /// call's status: IOBluetooth can fail for a device that is already connected,
+    /// or report success without disconnecting it.
+    private func settleAttempts() {
+        for (id, attempt) in attempts {
+            let isConnected = devices.first { $0.id == id }?.isConnected ?? false
+            if isConnected == attempt.wantsConnected {
+                attempts[id] = nil
+            } else if attempt.isOverdue {
+                attempts[id] = nil
+                if !attempt.wantsConnected {
+                    errorMessage = "Couldn't disconnect \(attempt.name)"
+                } else if attempt.status != kIOReturnSuccess {
+                    errorMessage = "Couldn't connect to \(attempt.name) — is it on and nearby?"
+                }
+            }
+        }
     }
 
     private func watchConnections() {
@@ -174,7 +289,7 @@ final class BluetoothManager: NSObject, ObservableObject {
                 selector: #selector(deviceDisconnected(_:device:))
             )
         }
-        scheduleRefresh()
+        refreshAfterConnectionChange()
     }
 
     @objc private func deviceDisconnected(_ notification: IOBluetoothUserNotification, device: IOBluetoothDevice) {
@@ -182,20 +297,23 @@ final class BluetoothManager: NSObject, ObservableObject {
         if let address = device.addressString {
             disconnectNotifications[address] = nil
         }
-        scheduleRefresh()
+        refreshAfterConnectionChange()
     }
 
     private func setUnavailable(_ state: Availability) {
         refreshGeneration += 1
         if availability != state { availability = state }
         if !devices.isEmpty { devices = [] }
+        if !attempts.isEmpty { attempts = [:] }
+        clearError()
     }
 
     // MARK: Device Details
 
     /// Keeps only devices macOS itself lists (IOBluetooth also returns stale
     /// pairing records, which showed up as duplicates) and prefers the system's
-    /// name and battery levels, which include the AirPods case.
+    /// name, connection state and battery levels, which include the AirPods case.
+    /// IOBluetooth's own `isConnected()` can miss a connected device.
     private static func merge(_ paired: [BluetoothDeviceInfo], with report: [String: SystemBluetoothReport.Entry]) -> [BluetoothDeviceInfo] {
         var seen: Set<String> = []
         return paired.compactMap { device in
@@ -207,21 +325,22 @@ final class BluetoothManager: NSObject, ObservableObject {
             return BluetoothDeviceInfo(
                 id: device.id,
                 name: entry.name,
-                icon: device.icon,
-                isConnected: device.isConnected,
-                battery: device.isConnected ? (entry.batteryText ?? device.battery) : nil
+                icon: device.icon == genericIcon ? (entry.icon ?? genericIcon) : device.icon,
+                isConnected: entry.isConnected,
+                battery: entry.batteryText ?? device.battery
             )
         }
     }
 
-    private static func info(for device: IOBluetoothDevice) -> BluetoothDeviceInfo {
-        let isConnected = device.isConnected()
+    /// Nil for a record without an address, which can't be matched or connected.
+    private static func info(for device: IOBluetoothDevice) -> BluetoothDeviceInfo? {
+        guard let address = device.addressString else { return nil }
         return BluetoothDeviceInfo(
-            id: device.addressString ?? UUID().uuidString,
-            name: device.name ?? device.addressString ?? "Unknown device",
+            id: address,
+            name: device.name ?? address,
             icon: icon(for: device),
-            isConnected: isConnected,
-            battery: isConnected ? batteryText(for: device) : nil
+            isConnected: device.isConnected(),
+            battery: batteryText(for: device)
         )
     }
 
@@ -246,6 +365,8 @@ final class BluetoothManager: NSObject, ObservableObject {
         return (percent("batteryPercentSingle") ?? percent("batteryPercentCombined")).map { "\($0)%" }
     }
 
+    private static let genericIcon = "dot.radiowaves.left.and.right"
+
     private static func icon(for device: IOBluetoothDevice) -> String {
         let name = (device.name ?? "").lowercased()
         if name.contains("airpods") { return "airpods" }
@@ -267,7 +388,7 @@ final class BluetoothManager: NSObject, ObservableObject {
             if device.deviceClassMinor & 0x20 != 0 { return "computermouse" }
             return "gamecontroller"
         default:
-            return "dot.radiowaves.left.and.right"
+            return genericIcon
         }
     }
 }
@@ -277,6 +398,8 @@ final class BluetoothManager: NSObject, ObservableObject {
 private enum SystemBluetoothReport {
     struct Entry {
         let name: String
+        let isConnected: Bool
+        let icon: String?
         let batteryText: String?
     }
 
@@ -308,12 +431,17 @@ private enum SystemBluetoothReport {
 
         var entries: [String: Entry] = [:]
         for section in sections {
-            for group in ["device_connected", "device_not_connected"] {
+            for (group, isConnected) in [("device_connected", true), ("device_not_connected", false)] {
                 for item in section[group] as? [[String: Any]] ?? [] {
                     for (name, value) in item {
                         guard let info = value as? [String: Any],
                               let address = info["device_address"] as? String else { continue }
-                        entries[normalize(address)] = Entry(name: name, batteryText: batteryText(info))
+                        entries[normalize(address)] = Entry(
+                            name: name,
+                            isConnected: isConnected,
+                            icon: icon(info["device_minorType"] as? String),
+                            batteryText: batteryText(info)
+                        )
                     }
                 }
             }
@@ -324,6 +452,16 @@ private enum SystemBluetoothReport {
     /// IOBluetooth uses "b4-59-76-…", system_profiler "B4:59:76:…".
     static func normalize(_ address: String) -> String {
         address.uppercased().replacingOccurrences(of: "-", with: ":")
+    }
+
+    private static func icon(_ minorType: String?) -> String? {
+        switch minorType {
+        case "Mouse": return "computermouse"
+        case "Keyboard": return "keyboard"
+        case "Speaker": return "hifispeaker"
+        case "Headphones", "Headset": return "headphones"
+        default: return nil
+        }
     }
 
     private static func batteryText(_ info: [String: Any]) -> String? {

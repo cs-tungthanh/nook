@@ -128,8 +128,14 @@ enum Constants {
         static let collapsedCount = 4
         static let settingsURL = "x-apple.systempreferences:com.apple.BluetoothSettings"
         static let privacySettingsURL = "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth"
-        /// Grace period before re-reading state after a disconnect
+        /// How often the device list refreshes while the island is open
+        static let refreshInterval: TimeInterval = 3
+        /// Grace period before re-reading state after a connection change
         static let refreshDelay: TimeInterval = 1
+        /// How long a connect or disconnect may take to show up before it counts as failed
+        static let settleTimeout: TimeInterval = 10
+        /// Longer than macOS takes to give up on an unreachable device (about 20 s)
+        static let connectTimeout: TimeInterval = 45
     }
 
     enum Permissions {

@@ -586,7 +586,9 @@ extension ContentView {
     }
 
     private func deviceRow(_ device: BluetoothDeviceInfo) -> some View {
-        HStack(spacing: 8) {
+        let isWaiting = !device.isConnected && bluetooth.isConnecting
+
+        return HStack(spacing: 8) {
             Image(systemName: device.icon)
                 .frame(width: 18)
                 .foregroundColor(device.isConnected ? .accentColor : .secondary)
@@ -623,6 +625,9 @@ extension ContentView {
                 }
                 .buttonStyle(CustomPlainButtonStyle())
                 .cornerRadius(5)
+                .disabled(isWaiting)
+                .opacity(isWaiting ? 0.4 : 1)
+                .help(isWaiting ? "Waiting for another device to connect" : "")
             }
         }
         .padding(.horizontal, 8)

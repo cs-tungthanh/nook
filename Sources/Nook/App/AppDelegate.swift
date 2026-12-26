@@ -338,14 +338,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         pomodoro.refreshNotificationPermission()
         systemMonitor.isIslandShown = true
         permissions.isIslandShown = true
+        bluetooth.isIslandShown = true
         addHighlight()
         startOutsideClickMonitor()
         startEscapeMonitor()
-        // Battery levels and connections change while the island is closed.
-        // Refresh once it's opening so the work never delays it appearing.
-        DispatchQueue.main.async { [weak self] in
-            self?.bluetooth.refresh()
-        }
         // Read here rather than at launch, so a signed-in account costs nothing
         // until the island (and its Music tile) is first opened. Throttled to
         // once a minute, and the playlists menu refreshes again when it opens.
@@ -370,6 +366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
         island.hide()
         systemMonitor.isIslandShown = false
         permissions.isIslandShown = false
+        bluetooth.isIslandShown = false
         removeHighlight()
         stopOutsideClickMonitor()
         stopEscapeMonitor()
